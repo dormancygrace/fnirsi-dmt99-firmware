@@ -231,6 +231,7 @@ pub mod battery {
 pub mod keys {
     use super::*;
     use ui::app::Key;
+    use crate::timing::held_ticks;
 
     pub enum Event {
         Key(Key),
@@ -269,7 +270,7 @@ pub mod keys {
     }
 
     /// Call every 10 ms. Arrows auto-repeat; OK is a short press, holding OK is Back.
-    pub fn poll() -> Option<Event> {
+    pub fn poll(elapsed: u16) -> Option<Event> {
         // SAFETY: called only from the main loop.
         let held = unsafe { &mut *core::ptr::addr_of_mut!(HELD) };
         let armed = unsafe { &mut *core::ptr::addr_of_mut!(POWER_ARMED) };
@@ -277,9 +278,11 @@ pub mod keys {
         let mut ev = None;
         for (i, &(pin, key)) in REPEAT.iter().enumerate() {
             if low & (1 << pin) != 0 {
-                held[i] = held[i].saturating_add(1);
+                let old = held[i];
+                held[i] = held_ticks(old, elapsed);
                 let h = held[i];
-                if h == 2 || (h > REPEAT_AFTER && (h - REPEAT_AFTER) % REPEAT_EVERY == 0) {
+                let repeats = |n: u16| n.saturating_sub(REPEAT_AFTER) / REPEAT_EVERY;
+                if (old == 1 && h >= 2) || repeats(h) > repeats(old) {
                     ev = Some(Event::Key(key));
                 }
             } else {
@@ -301,8 +304,9 @@ pub mod keys {
                 continue;
             }
             if low & (1 << pin) != 0 {
-                *h = h.saturating_add(1);
-                if *h == LONG {
+                let old = *h;
+                *h = held_ticks(old, elapsed);
+                if old < LONG && *h >= LONG {
                     ev = Some(Event::Key(long));
                 }
             } else {
@@ -314,8 +318,9 @@ pub mod keys {
         }
         let h = &mut held[REPEAT.len() + DUAL.len()];
         if low & (1 << POWER_PIN) != 0 {
-            *h = h.saturating_add(1);
-            if *armed && *h == 30 {
+            let old = *h;
+            *h = held_ticks(old, elapsed);
+            if *armed && old < 30 && *h >= 30 {
                 ev = Some(Event::Power);
             }
         } else {
@@ -333,7 +338,7 @@ pub mod timer {
 
     const TIM3: u32 = 0x4000_0400;
     static mut LAST: u16 = 0;
-    static mut TENTHS_MS: u32 = 0;
+    static mut CLOCK: crate::timing::Clock = crate::timing::Clock::new();
 
     pub fn init() {
         modify(RCC_APB1PCENR, 0, 1 << 1);
@@ -346,11 +351,12 @@ pub mod timer {
     /// Ticks of 10 ms since `init`. Call at least every 6.5 s (the counter wraps at 65536 / 10 kHz).
     pub fn now() -> u32 {
         // SAFETY: single-threaded.
-        let (last, acc) = unsafe { (&mut *core::ptr::addr_of_mut!(LAST), &mut *core::ptr::addr_of_mut!(TENTHS_MS)) };
+        let last = unsafe { &mut *core::ptr::addr_of_mut!(LAST) };
+        let clock = unsafe { &mut *core::ptr::addr_of_mut!(CLOCK) };
         let cnt = rd(TIM3 + 0x24) as u16;
-        *acc = acc.wrapping_add(cnt.wrapping_sub(*last) as u32);
+        let ticks = clock.advance(cnt.wrapping_sub(*last));
         *last = cnt;
-        *acc / 100
+        ticks
     }
 }
 

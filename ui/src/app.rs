@@ -190,12 +190,54 @@ impl Control {
 }
 const VISIBLE: u8 = 4;
 
+/// Physical quantity and multiplier relative to its smallest supported unit.
+fn scale(unit: u8) -> (u8, i64) {
+    match unit {
+        6 => (7, 1000), // V -> mV
+        8..=10 => (8, 1000_i64.pow((unit - 8) as u32)),
+        11..=13 => (11, 1000_i64.pow((unit - 11) as u32)),
+        15..=17 => (15, 1000_i64.pow((unit - 15) as u32)),
+        18..=20 => (18, 1000_i64.pow((unit - 18) as u32)),
+        _ => (unit, 1),
+    }
+}
+
+/// Subtract before rounding. Use the larger unit and the current range's precision
+/// where possible, keeping up to three fractional digits when scaling up.
+fn difference((m, d, u): (i32, i32, u8), (base, div, unit): (i32, i32, u8)) -> (i32, i32, u8) {
+    let (_, a) = scale(u);
+    let (_, b) = scale(unit);
+    let (out, mut precision) = if b > a { (unit, 1000) } else { (u, d) };
+    // Thousandths of the smallest unit fit in i64 even for MHz and megohms.
+    let delta = m as i64 * a * (1000 / d as i64) - base as i64 * b * (1000 / div as i64);
+    // A reference from a much higher range must still fit the display.
+    while precision > 1 && delta.abs() >= 10_000 * a.max(b) * (1000 / precision as i64) {
+        precision /= 10;
+    }
+    let step = a.max(b) * (1000 / precision as i64);
+    let rounded = (delta + delta.signum() * (step / 2)) / step;
+    (rounded as i32, precision, out)
+}
+
+struct Value {
+    text: Txt<16>,
+    layout: Option<Digits>,
+}
+
+struct Digits {
+    negative: bool,
+    unit: &'static str,
+    x: i32,
+    y: i32,
+}
+
 pub struct App {
     screen: Screen,
     sel: u8,
     top: u8,
     pub s: Settings,
     reading: Option<Reading>,
+    live: Option<Reading>, // sound follows the chip even during HOLD
     hold: bool,
     /// REL reference: (mantissa, divisor, unit)
     rel: Option<(i32, i32, u8)>,
@@ -233,6 +275,9 @@ const ANIM_STEPS: u8 = 6;
 /// Screen rows the mode strip occupies (redrawn alone while it animates).
 pub const CAROUSEL_ROWS: (i32, i32) = (188, 240);
 
+pub const READING_ROWS: (i32, i32) = (36, 184);
+pub const STATUS_ROWS: (i32, i32) = (0, 36);
+
 /// Battery charge in percent; stock firmware's linear model, 3.40 V = 0 %, 4.00 V = 100 %.
 pub fn battery_percent(mv: u32) -> u32 {
     (mv.saturating_sub(3400) / 6).min(100)
@@ -250,6 +295,7 @@ impl App {
             top: 0,
             s,
             reading: None,
+            live: None,
             hold: false,
             rel: None,
             command: Some(mode.command()),
@@ -322,7 +368,7 @@ impl App {
         if let (Screen::Play, Some(g)) = (self.screen, &self.game) {
             return g.sound(t10);
         }
-        let r = self.reading;
+        let r = self.live;
         match self.mode() {
             Mode::Ncv if self.s.own_ncv => {
                 let level = r.map(|r| r.symbols.iter().filter(|&&s| s == 16).count()).unwrap_or(0);
@@ -354,7 +400,7 @@ impl App {
     }
 
     pub fn animating(&self) -> bool {
-        self.anim > 0
+        self.screen == Screen::Measure && self.anim > 0
     }
 
     /// Advance the carousel animation by one frame (call every ~20 ms while `animating`).
@@ -379,6 +425,9 @@ impl App {
                 Some(m) if m != self.mode() => {
                     self.s.mode = MODES.iter().position(|x| *x == m).unwrap_or(0) as u8;
                     self.reading = None;
+                    self.live = None;
+                    self.hold = false;
+                    self.anim = 0;
                     self.rel = None;
                     self.screen == Screen::Measure
                 }
@@ -399,6 +448,7 @@ impl App {
                 false
             }
             Frame::Display(r) => {
+                self.live = Some(r);
                 if self.hold || self.reading == Some(r) {
                     return false;
                 }
@@ -406,6 +456,11 @@ impl App {
                 // (NCV is exempt: there a blank display means "no field")
                 if r.is_blank() && self.reading.is_some() && self.mode() != Mode::Ncv {
                     return false;
+                }
+                if let Some((_, _, unit)) = self.rel {
+                    if r.number().is_some() && scale(unit).0 != scale(r.unit).0 {
+                        self.rel = None;
+                    }
                 }
                 self.reading = Some(r);
                 self.screen == Screen::Measure
@@ -474,6 +529,7 @@ impl App {
         let old_group = group_of(self.mode());
         self.s.mode = MODES.iter().position(|x| *x == m).unwrap_or(0) as u8;
         self.reading = None;
+        self.live = None;
         self.rel = None;
         self.hold = false;
         self.command = Some(m.command());
@@ -540,7 +596,12 @@ impl App {
                 self.set_mode(GROUP_DOWN[i]);
             }
             Key::Ok => self.set_mode(Mode::Auto),
-            Key::Up => self.hold = !self.hold,
+            Key::Up => {
+                self.hold = !self.hold;
+                if let (false, Some(r)) = (self.hold, self.live) {
+                    self.on_frame(Frame::Display(r));
+                }
+            }
             Key::UpLong => {
                 self.rel = match (self.rel, self.reading.and_then(|r| r.number().map(|(m, d)| (m, d, r.unit)))) {
                     (None, Some(v)) => Some(v),
@@ -622,22 +683,41 @@ impl App {
         true
     }
 
+    /// Reuse formatted digits and their layout across all bands in this frame.
+    pub fn renderer<'a>(&'a self, inp: &'a Inputs) -> impl FnMut(&mut Canvas) + 'a {
+        let mut value = None;
+        move |c| self.draw_band(c, inp, &mut value)
+    }
+
     pub fn draw(&self, c: &mut Canvas, inp: &Inputs) {
+        self.draw_band(c, inp, &mut None);
+    }
+
+    fn draw_band(&self, c: &mut Canvas, inp: &Inputs, value: &mut Option<Value>) {
         let en = self.s.english;
         if let (Screen::Play, Some(g)) = (self.screen, &self.game) {
             return g.draw(c, en, self.best[g.index()][g.level()]);
         }
         c.clear(BG);
-        let title = match self.screen {
-            Screen::Menu => tr(en, "Настройки", "Settings"),
-            Screen::Games => tr(en, "Игры", "Games"),
-            Screen::Level => games::name(self.game_sel as usize, en),
-            _ => self.mode().name(en),
-        };
-        c.text(&BODY, STATUS_MARGIN, status_baseline(), title, ON_SURFACE);
-        self.status_icons(c, inp);
+        if c.y0 < STATUS_ROWS.1 {
+            let title = match self.screen {
+                Screen::Menu => tr(en, "Настройки", "Settings"),
+                Screen::Games => tr(en, "Игры", "Games"),
+                Screen::Level => games::name(self.game_sel as usize, en),
+                _ => self.mode().name(en),
+            };
+            c.text(&BODY, STATUS_MARGIN, status_baseline(), title, ON_SURFACE);
+            self.status_icons(c, inp);
+        }
         match self.screen {
-            Screen::Measure => self.measure(c),
+            Screen::Measure => {
+                if c.y0 < READING_ROWS.1 && c.y0 + c.rows > READING_ROWS.0 {
+                    self.measure(c, value);
+                }
+                if c.y0 + c.rows > CAROUSEL_ROWS.0 {
+                    self.carousel(c);
+                }
+            }
             Screen::Games | Screen::Play => self.games_list(c),
             Screen::Level => self.level_list(c),
             Screen::Menu => {
@@ -666,7 +746,7 @@ impl App {
         }
     }
 
-    fn measure(&self, c: &mut Canvas) {
+    fn measure(&self, c: &mut Canvas, value: &mut Option<Value>) {
         let mode = self.mode();
         c.round_rect(12, 36, W - 24, 148, 28, SURFACE);
         // chips: AC/DC, HOLD, REL
@@ -705,9 +785,8 @@ impl App {
                 let (t, col) = if active { (tr(en, "Фаза!", "Live!"), RED) } else { (tr(en, "Нет фазы", "No live wire"), ON_SURFACE_VAR) };
                 big_word(c, t, CARD_CY, col);
             }
-            (_, Some(r)) => self.value(c, &r),
+            (_, Some(r)) => self.value(c, &r, value),
         }
-        self.carousel(c);
     }
 
     /// The current key's modes in fixed cells; the selected one is highlighted, and the
@@ -729,20 +808,19 @@ impl App {
         }
     }
 
-    fn value(&self, c: &mut Canvas, r: &Reading) {
+    fn prepare_value(&self, r: &Reading) -> Value {
         let mut unit = r.unit_str();
         let mut t = Txt::<16>::new();
         let mut neg = false;
         match r.number() {
-            Some((mut m, d)) => {
-                if r.unit == 21 && self.s.fahrenheit {
-                    m = m * 9 / 5 + 32 * d;
+            Some((m, d)) => {
+                let raw = (m, d, r.unit);
+                let (mut m, d, u) = self.rel.map_or(raw, |base| difference(raw, base));
+                if u == 21 && self.s.fahrenheit {
+                    m = m * 9 / 5 + if self.rel.is_some() { 0 } else { 32 * d };
                     unit = "°F";
-                }
-                if let Some((rm, rd, ru)) = self.rel {
-                    if ru == r.unit && rd == d {
-                        m -= rm;
-                    }
+                } else if u != r.unit {
+                    unit = Reading { unit: u, ..*r }.unit_str();
                 }
                 neg = m < 0;
                 let a = m.unsigned_abs();
@@ -760,13 +838,8 @@ impl App {
                 let mut b = [0u8; 8];
                 let n = r.text(&mut b);
                 let s = core::str::from_utf8(&b[..n]).unwrap_or("").trim();
-                if s == "AUTO" {
-                    big_word(c, s, CARD_CY - 12, ON_SURFACE);
-                    c.text_centered(&BODY, W / 2, CARD_CY + 36, tr(self.s.english, "Приложите щупы к цепи", "Touch the probes to a circuit"), ON_SURFACE_VAR);
-                } else {
-                    big_word(c, s, CARD_CY, ON_SURFACE);
-                }
-                return;
+                let _ = t.write_str(s);
+                return Value { text: t, layout: None };
             }
         }
         // Centre "−digits" with a minus slot that is always reserved: Roboto digits are tabular,
@@ -774,11 +847,26 @@ impl App {
         let mw = HUGE.width("-");
         let x = (W - mw - HUGE.width(t.as_str())) / 2;
         let y = digits_y(self.s.range_bar);
-        if neg {
-            c.text(&HUGE, x, y, "-", ON_SURFACE);
+        Value { text: t, layout: Some(Digits { negative: neg, unit, x, y }) }
+    }
+
+    fn value(&self, c: &mut Canvas, r: &Reading, cache: &mut Option<Value>) {
+        let v = cache.get_or_insert_with(|| self.prepare_value(r));
+        let s = v.text.as_str();
+        let Some(v) = &v.layout else {
+            if s == "AUTO" {
+                big_word(c, s, CARD_CY - 12, ON_SURFACE);
+                c.text_centered(&BODY, W / 2, CARD_CY + 36, tr(self.s.english, "Приложите щупы к цепи", "Touch the probes to a circuit"), ON_SURFACE_VAR);
+            } else {
+                big_word(c, s, CARD_CY, ON_SURFACE);
+            }
+            return;
+        };
+        if v.negative {
+            c.text(&HUGE, v.x, v.y, "-", ON_SURFACE);
         }
-        c.text(&HUGE, x + mw, y, t.as_str(), ON_SURFACE);
-        c.text_right(&TITLE, W - 32, 72, unit, PRIMARY);
+        c.text(&HUGE, v.x + HUGE.width("-"), v.y, s, ON_SURFACE);
+        c.text_right(&TITLE, W - 32, 72, v.unit, PRIMARY);
         if let Some((fill, full)) = r.range().filter(|_| self.s.range_bar) {
             range_bar(c, fill, full, r.unit_str());
         }
@@ -1114,6 +1202,86 @@ mod tests {
         let blank = Reading { symbols: [17; 4], ..Reading::default() };
         assert!(!a.on_frame(Frame::Display(blank)));
         assert_eq!(a.reading, Some(v));
+    }
+
+    #[test]
+    fn relative_ranges_and_prefixes() {
+        assert_eq!(difference((1001, 100, 6), (9990, 1000, 6)), (2, 100, 6));
+        assert_eq!(difference((9990, 1000, 6), (1001, 100, 6)), (-20, 1000, 6));
+        assert_eq!(difference((1000, 1000, 6), (995, 1, 7)), (5, 1000, 6));
+        assert_eq!(difference((999, 1, 11), (1, 1, 12)), (-1, 1000, 12));
+        assert_eq!(difference((1, 1, 13), (500, 1, 12)), (1, 1, 13)); // half up
+        assert_eq!(difference((1, 1, 11), (9999, 1, 13)), (-9999, 1, 13));
+        assert_eq!(difference((1, 1000, 6), (9999, 1, 6)), (-9999, 1, 6));
+    }
+
+    #[test]
+    fn fahrenheit_relative_zero_and_quantity_change() {
+        let mut a = App::new(Settings { fahrenheit: true, ..Settings::default() });
+        a.on_frame(Frame::Event(a.mode() as u8));
+        let r = Reading { symbols: [0, 2, 0, 0], decimal_after: 3, unit: 21, ..Reading::default() };
+        a.on_frame(Frame::Display(r));
+        assert_eq!(a.prepare_value(&r).text.as_str(), "68.0");
+        a.key(Key::UpLong);
+        assert_eq!(a.prepare_value(&r).text.as_str(), "0.0");
+        let next = Reading { symbols: [0, 2, 1, 0], ..r };
+        assert_eq!(a.prepare_value(&next).text.as_str(), "1.8");
+        a.on_frame(Frame::Display(Reading { unit: 6, ..next }));
+        assert_eq!(a.rel, None);
+    }
+
+    #[test]
+    fn hold_freezes_only_the_display() {
+        let mut a = App::new(Settings { own_ncv: true, own_continuity: true, ..Settings::default() });
+        for (mode, off, on, hz) in [
+            (Mode::Ncv, [17; 4], [16; 4], 4000),
+            (Mode::Diode, [17, 0, 14, 17], [0, 0, 0, 3], 2700),
+        ] {
+            a.set_mode(mode);
+            a.on_frame(Frame::Event(mode as u8));
+            let r = Reading { symbols: off, decimal_after: 1, ..Reading::default() };
+            let active = Reading { symbols: on, ..r };
+            a.on_frame(Frame::Display(r));
+            a.key(Key::Up);
+            assert!(!a.on_frame(Frame::Display(active)));
+            assert_eq!(a.sound(0), Sound::Tone { hz });
+            assert_eq!(a.reading, Some(r));
+            a.key(Key::Up);
+            assert_eq!(a.reading, Some(active));
+            a.key(Key::Up);
+            assert!(!a.on_frame(Frame::Display(r)));
+            assert_eq!(a.sound(0), Sound::Mask);
+            assert_eq!(a.reading, Some(active));
+        }
+    }
+
+    #[test]
+    fn partial_refresh_matches_full_frame() {
+        let mut a = App::new(Settings::default());
+        let mut inp = Inputs::default();
+        let mut pixels = std::vec![0u16; 320 * 240];
+        let mut expected = pixels.clone();
+        let paint = |a: &App, inp: &Inputs, rows, screen: &mut [u16]| {
+            crate::render_rows(&mut [0; 320 * 24], rows, a.renderer(inp), |band, y, n| {
+                screen[y as usize * 320..(y + n) as usize * 320].copy_from_slice(band);
+            });
+        };
+        a.set_mode(Mode::DcV);
+        a.set_mode(Mode::Ohm);
+        a.on_frame(Frame::Event(a.mode() as u8));
+        paint(&a, &inp, (0, 240), &mut pixels);
+        for (symbols, decimal_after) in [([9, 9, 9, 0], 1), ([1, 0, 0, 1], 2), ([17, 0, 14, 17], 0)] {
+            assert!(a.on_frame(Frame::Display(Reading { symbols, decimal_after, unit: 11, ..Reading::default() })));
+            inp.charging = !inp.charging;
+            a.step_anim();
+            for rows in [STATUS_ROWS, READING_ROWS, CAROUSEL_ROWS] {
+                paint(&a, &inp, rows, &mut pixels);
+            }
+            crate::render_frame(&mut [0; 320 * 24], |c| a.draw(c, &inp), |band, y, n| {
+                expected[y as usize * 320..(y + n) as usize * 320].copy_from_slice(band);
+            });
+            assert!(pixels == expected);
+        }
     }
 
     #[test]

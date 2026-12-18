@@ -1,13 +1,15 @@
 //! DMT-99 custom firmware: boots from the stock bootloader, drives the LCD, keys, backlight,
-//! buzzer, battery ADC and power latch, and runs the shared `ui` app. No measurements yet.
+//! buzzer, battery ADC and power latch, and runs the shared `ui` app.
 #![no_std]
 #![no_main]
 
 mod hw;
+mod timing;
 
 use hw::*;
 use ui::app::{App, Inputs, Settings, Sound};
 use ui::meter::Stream;
+use ui::app::{battery_percent, CAROUSEL_ROWS, READING_ROWS, STATUS_ROWS};
 
 core::arch::global_asm!(
     r#"
@@ -99,16 +101,10 @@ fn apply_sound(cur: &mut Sound, want: Sound, duty: u32) {
     *cur = want;
 }
 
-fn redraw(app: &App, inp: &Inputs) {
+fn redraw_rows(app: &App, inp: &Inputs, rows: (i32, i32)) {
     // SAFETY: single-threaded, no interrupts; BAND is only used here.
     let band = unsafe { &mut *core::ptr::addr_of_mut!(BAND) };
-    ui::render_frame(band, |c| app.draw(c, inp), lcd::push_rows);
-}
-
-fn redraw_rows(app: &App, inp: &Inputs, rows: (i32, i32)) {
-    // SAFETY: as in `redraw`.
-    let band = unsafe { &mut *core::ptr::addr_of_mut!(BAND) };
-    ui::render_rows(band, rows, |c| app.draw(c, inp), lcd::push_rows);
+    ui::render_rows(band, rows, app.renderer(inp), lcd::push_rows);
 }
 
 fn read_inputs() -> Inputs {
@@ -149,11 +145,12 @@ extern "C" fn main() -> ! {
 
     let mut app = App::new(settings);
     let mut inp = read_inputs();
-    redraw(&app, &inp);
+    redraw_rows(&app, &inp, (0, ui::H));
     apply_backlight(&app.s);
 
     let mut stream = Stream::default();
-    let mut tick: u32 = 0;
+    let mut last = timer::now();
+    let mut battery_at = last;
     let mut idle: u32 = 0;
     let mut was_menu = false;
     // chip-beep masking: runs from power-on until the first mode is confirmed, then after each command
@@ -161,13 +158,19 @@ extern "C" fn main() -> ! {
     let mut tail: u32 = if settings.quiet_switch { MASK_TAIL_TICKS } else { 0 };
     let mut masked_for: u32 = 0;
     loop {
-        delay_ms(10);
-        tick = tick.wrapping_add(1);
-        idle = idle.saturating_add(1);
-        let now = timer::now();
+        // Drawing and UART transmission count towards the 10 ms polling interval.
+        let mut now = timer::now();
+        while now == last {
+            now = timer::now();
+        }
+        let elapsed = now.wrapping_sub(last);
+        last = now;
+        idle = idle.saturating_add(elapsed);
+        let mut reading = false;
+        let mut status = false;
         let mut dirty = app.tick(now);
         keys::set_instant(app.in_game());
-        match keys::poll() {
+        match keys::poll(elapsed.min(u16::MAX as u32) as u16) {
             Some(keys::Event::Power) => shutdown(&app),
             Some(keys::Event::Key(k)) => {
                 idle = 0;
@@ -183,45 +186,59 @@ extern "C" fn main() -> ! {
             settings_flash::save(&app.s.to_bytes()); // leaving the menu commits the settings
         }
         was_menu = app.in_menu();
+        let mut mask_elapsed = elapsed;
         if let Some(cmd) = app.take_command() {
             if app.s.quiet_switch {
                 apply_sound(&mut sound, Sound::Mask, 0); // the chip beeps on every mode command
                 tail = MASK_TAIL_TICKS;
                 masked_for = 0;
+                mask_elapsed = 0;
             }
             meter_uart::send(&cmd);
         }
         meter_uart::drain(|b| {
             if let Some(f) = stream.feed(b) {
-                dirty |= app.on_frame(f);
+                let mode = app.mode();
+                if app.on_frame(f) {
+                    dirty |= mode != app.mode();
+                    reading = true;
+                }
             }
         });
         // keep masking while the chip has not confirmed the mode, then for the tail
         if tail > 0 {
-            masked_for += 1;
+            masked_for += mask_elapsed;
             if !app.awaiting_ack() || masked_for >= MASK_MAX_TICKS {
-                tail -= 1;
+                tail = tail.saturating_sub(mask_elapsed);
             }
         }
         let own = app.sound(now);
         let want = if tail > 0 && !matches!(own, Sound::Tone { .. }) { Sound::Mask } else { own };
         apply_sound(&mut sound, want, app.s.beep_duty());
-        if tick % 200 == 0 {
-            let now = read_inputs();
-            if now.charging != inp.charging || now.battery_mv / 10 != inp.battery_mv / 10 {
-                inp = now;
-                dirty = true;
-            }
+        if now.wrapping_sub(battery_at) >= 200 {
+            battery_at = now;
+            let next = read_inputs();
+            status = !app.in_game() && (next.charging != inp.charging
+                || battery_percent(next.battery_mv) != battery_percent(inp.battery_mv));
+            inp = next;
         }
         let off_min = app.s.auto_off_minutes();
         if off_min != 0 && idle >= off_min * 60 * 100 {
             shutdown(&app);
         }
         if dirty {
-            redraw(&app, &inp);
-        } else if app.animating() {
-            app.step_anim();
-            redraw_rows(&app, &inp, ui::app::CAROUSEL_ROWS);
+            redraw_rows(&app, &inp, (0, ui::H));
+        } else {
+            if status {
+                redraw_rows(&app, &inp, STATUS_ROWS);
+            }
+            if reading {
+                redraw_rows(&app, &inp, READING_ROWS);
+            }
+            if app.animating() {
+                app.step_anim();
+                redraw_rows(&app, &inp, CAROUSEL_ROWS);
+            }
         }
     }
 }
