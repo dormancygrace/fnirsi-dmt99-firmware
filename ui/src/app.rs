@@ -524,6 +524,15 @@ impl App {
         self.screen = Screen::Play;
     }
 
+    pub fn about_open(&self) -> bool {
+        self.screen == Screen::Menu && self.about
+    }
+
+    pub fn resume_meter(&mut self) {
+        self.about = false;
+        self.set_mode(self.mode());
+    }
+
     fn set_mode(&mut self, m: Mode) {
         let (_, old_n, old_i) = self.slots();
         let old_group = group_of(self.mode());
@@ -1018,7 +1027,7 @@ fn about_dialog(c: &mut Canvas, en: bool) {
 }
 
 /// Pick the string for the UI language.
-fn tr(en: bool, ru: &'static str, english: &'static str) -> &'static str {
+pub(crate) fn tr(en: bool, ru: &'static str, english: &'static str) -> &'static str {
     if en {
         english
     } else {

@@ -205,26 +205,124 @@ pub mod battery {
         modify(ADC1 + 0x08, 0, 7 << 17 | 1 << 20); // SWSTART trigger
     }
 
-    fn sample() -> u32 {
+    pub(super) fn sample() -> Option<u32> {
         modify(ADC1 + 0x08, 0, 1 << 22);
         let mut n = 0;
         while rd(ADC1) & 2 == 0 {
             n += 1;
             if n > 100_000 {
-                return 0;
+                return None;
             }
         }
-        rd(ADC1 + 0x4C) & 0xFFF
+        Some(rd(ADC1 + 0x4C) & 0xFFF)
     }
 
     /// Stock conversion: mV = raw * 6600 / 4096 (3.3 V reference, 1:2 divider).
     pub fn millivolts() -> u32 {
-        let raw = (0..16).map(|_| sample()).sum::<u32>() / 16;
+        let raw = (0..16).map(|_| sample().unwrap_or(0)).sum::<u32>() / 16;
         raw * 6600 >> 12
     }
 
     pub fn charging() -> bool {
         rd(GPIOA + INDR) & (1 << 8) != 0
+    }
+}
+
+
+/// Passive PA1 measurements. TIM2 runs at 1 MHz with the normal 144 MHz clock.
+pub mod probe_hw {
+    use super::*;
+    use ui::diagnostics::{N, STEP_US};
+
+    pub fn start() {
+        wr(TIM2, 0);
+        pin_mode(GPIOA, 1, IN_FLOAT);
+        wr(TIM2 + 0x20, 0);
+        wr(TIM2 + 0x08, 0);
+        wr(TIM2 + 0x18, 1 << 8); // CC2S = 01, TI2 rising edge
+        wr(TIM2 + 0x28, 143);
+        wr(TIM2 + 0x2c, 65535);
+        wr(TIM2 + 0x14, 1);
+        wr(TIM2 + 0x20, 1 << 4);
+        wr(TIM2, 1);
+    }
+
+    pub fn stop() {
+        wr(TIM2, 0);
+        wr(TIM2 + 0x20, 0);
+        wr(TIM2 + 0x18, 0);
+        buzzer::off();
+    }
+
+    fn us() -> u16 {
+        rd(TIM2 + 0x24) as u16
+    }
+
+    pub fn scope() -> Option<[u16; N]> {
+        pin_mode(GPIOA, 1, ANALOG);
+        let sample_time = rd(ADC1 + 0x10);
+        modify(ADC1 + 0x10, 7 << 3, 7 << 3);
+        wr(ADC1 + 0x34, 1);
+        let capture = || {
+            battery::sample()?; // discard after switching channels
+            let mut v = [0; N];
+            let start = us();
+            for (i, x) in v.iter_mut().enumerate() {
+                let target = i as u16 * STEP_US as u16;
+                let mut timeout = 5000;
+                while us().wrapping_sub(start) < target {
+                    timeout -= 1;
+                    if timeout == 0 {
+                        return None;
+                    }
+                }
+                if us().wrapping_sub(start) > target + 4 {
+                    return None;
+                }
+                *x = battery::sample()? as u16;
+            }
+            Some(v)
+        };
+        let samples = capture();
+        wr(ADC1 + 0x34, 10);
+        wr(ADC1 + 0x10, sample_time);
+        pin_mode(GPIOA, 1, IN_FLOAT);
+        samples
+    }
+
+    /// Poll hardware captures in a bounded window. Reject sporadic edges.
+    pub fn frequency() -> u32 {
+        wr(TIM2 + 0x10, 0);
+        let start = us();
+        let mut prev: Option<u16> = None;
+        let mut count = 0;
+        let mut span = 0u32;
+        let (mut min, mut max) = (u16::MAX, 0);
+        for _ in 0..100_000 {
+            if us().wrapping_sub(start) >= 3200 {
+                break;
+            }
+            let status = rd(TIM2 + 0x10);
+            if status & (1 << 10) != 0 {
+                return 0;
+            }
+            if status & (1 << 2) != 0 {
+                let stamp = rd(TIM2 + 0x38) as u16; // read clears CC2IF
+                if let Some(p) = prev {
+                    let d = stamp.wrapping_sub(p);
+                    min = min.min(d);
+                    max = max.max(d);
+                    span += d as u32;
+                    count += 1;
+                }
+                prev = Some(stamp);
+            }
+        }
+        if count >= 2 && min >= 50 && max - min <= min / 5 {
+            count * 1_000_000 / span
+        } else {
+            0
+        }
     }
 }
 

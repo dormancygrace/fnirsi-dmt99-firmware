@@ -154,6 +154,27 @@ fn main() {
     let mut inp = Inputs { battery_mv: 3712, charging: false };
     let mut fb = vec![0u16; (W * H) as usize];
 
+    // Synthetic signals for checking layout only, never fed to the device.
+    if args.get(1).map(String::as_str) == Some("--probe-shot") {
+        use ui::diagnostics::Monitor;
+        let mut m=Monitor::default(); m.ready=true;
+        m.page=args[3].parse().unwrap();
+        let open=fake_chip(Mode::Diode,0);
+        m.frame(0,ui::meter::decode(&open),open);
+        if m.page==2 {m.key(Key::Ok,0);}
+        m.samples=Some(core::array::from_fn(|i|if i%10<4 {3000} else {150}));
+        m.hz=4000;
+        m.trial.observe(20,4000);
+        let short=frame(b"0003",1,false,0,(0,128,2));
+        m.frame(72,ui::meter::decode(&short),short);
+        let en=args.get(4).is_some_and(|x|x=="en");
+        ui::render_frame(&mut [0;320*24],|c|m.draw(c,en),|px,y,n|{
+            fb[y as usize*320..(y+n) as usize*320].copy_from_slice(px);
+        });
+        save_ppm(&args[2],&fb);
+        return;
+    }
+
     if args.get(1).map(String::as_str) == Some("--shot") {
         let path = args.get(2).expect("--shot PATH [keys]");
         let keys = args.get(3).map(|s| s.split(',').filter(|s| !s.is_empty()).collect()).unwrap_or(Vec::<&str>::new());

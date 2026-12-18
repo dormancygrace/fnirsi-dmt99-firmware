@@ -4,6 +4,7 @@
 #![no_main]
 
 mod hw;
+mod probe;
 mod timing;
 
 use hw::*;
@@ -174,6 +175,16 @@ extern "C" fn main() -> ! {
             Some(keys::Event::Power) => shutdown(&app),
             Some(keys::Event::Key(k)) => {
                 idle = 0;
+                if app.about_open() && k == ui::app::Key::RightLong {
+                    probe::run(&app);
+                    stream = Stream::default();
+                    app.resume_meter();
+                    sound = Sound::Free;
+                    tail = 0;
+                    last = timer::now();
+                    redraw_rows(&app, &inp, (0, ui::H));
+                    continue;
+                }
                 let before = app.s.brightness;
                 dirty |= app.key(k);
                 if app.s.brightness != before {

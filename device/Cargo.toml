@@ -7,7 +7,7 @@ edition = "2021"
 ui = { path = "../ui" }
 
 [profile.release]
-opt-level = 3
+opt-level = 2
 lto = true
 codegen-units = 1
 panic = "abort"

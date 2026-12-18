@@ -122,7 +122,7 @@ mod tests {
     /// is skipped silently when drawing, which is easy to miss on screen).
     #[test]
     fn every_ui_string_has_its_glyphs() {
-        let sources = [include_str!("app.rs"), include_str!("games.rs"), include_str!("meter.rs")];
+        let sources = [include_str!("app.rs"), include_str!("games.rs"), include_str!("meter.rs"), include_str!("diagnostics.rs")];
         for src in sources {
             let mut chars = src.chars().peekable();
             let mut in_str = false;

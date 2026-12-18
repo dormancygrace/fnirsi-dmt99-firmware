@@ -304,6 +304,11 @@ impl Default for Stream {
 }
 
 impl Stream {
+    /// Copy immediately after feed returns Frame::Display, before the next byte.
+    pub fn display_bytes(&self) -> [u8; 12] {
+        self.buf
+    }
+
     pub fn feed(&mut self, byte: u8) -> Option<Frame> {
         self.buf[self.n] = byte;
         self.n += 1;
